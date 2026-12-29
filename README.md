@@ -50,7 +50,9 @@ Both tables contain the peptide name (`PepName`), the four base-tool outputs (`F
 1. **Base predictors.** UMPred-FRL, Umami_YYDS, TastePeptidesDM and Umami-MRNN are run on each peptide; their outputs form the four Level-0 features.
 2. **Meta-learners.** LR, RF and GBDT are trained on the four features using Pep2149. Hyperparameters are selected by grid search.
 3. **Model selection.** Nested 5-fold cross-validation on Pep2149 is repeated with three random seeds (42, 123, 2024), with an inner 5-fold grid search and a single pre-specified criterion: mean outer-fold ROC-AUC. The test set is not used for tuning or selection. RF is selected as the primary model; LR and GBDT are also evaluated.
-4. **Evaluation.** The final models are refitted on Pep2149 and evaluated on Pep352 with accuracy, precision, recall, F1-score, MCC, ROC-AUC and average precision. The code also reports stratified bootstrap 95% confidence intervals, paired DeLong tests with Holm correction, consensus-stratified cross-tabulations, calibration (Brier score, ECE and reliability bins) and a threshold sweep.
+4. **Evaluation.** The final models are refitted on Pep2149 and evaluated on Pep352 with accuracy, precision, recall, specificity, F1-score, MCC, ROC-AUC and average precision. The code also reports stratified bootstrap 95% confidence intervals, paired DeLong tests with Holm correction, consensus-stratified cross-tabulations, calibration (Brier score, ECE and reliability bins) and a threshold sweep.
+
+The nested cross-validation is used for model selection and performance estimation. The final deployed models are refitted on the full training set with fixed hyperparameters selected by full-training 5-fold grid search on Pep2149 (LR C = 1; RF 200 trees, max depth 5, min samples split 5; GBDT 100 trees, learning rate 0.05, max depth 3). Test labels are not used for tuning, selection or fitting.
 
 ## Installation
 
@@ -74,14 +76,15 @@ The full run performs the nested cross-validation, fits the final models and wri
 python UmamiCPM.py --quick --outdir outputs_quick
 ```
 
-Custom paths and bootstrap settings are also supported:
+Custom paths, bootstrap settings and parallel jobs are also supported:
 
 ```bash
 python UmamiCPM.py \
   --train "data/Training dataset.xlsx" \
   --test "data/Independent validation dataset.xlsx" \
   --outdir outputs \
-  --n-boot 2000
+  --n-boot 2000 \
+  --n-jobs -1
 ```
 
 ### Outputs
@@ -94,8 +97,10 @@ python UmamiCPM.py \
 | `Pep352_predictions.csv` | Per-peptide tool outputs and meta-learner predictions |
 | `consensus_strata.csv` | Consensus-count × model cross-tabulation |
 | `calibration.csv` | Reliability bins (mean predicted probability and observed umami fraction) |
-| `threshold_sweep.csv` | RF candidate counts and metrics across thresholds 0.2–0.8 |
+| `threshold_sweep.csv` | Primary-model candidate counts and metrics across thresholds 0.2–0.8 |
 | `delong.csv` | Paired AUC comparisons with Holm-adjusted P values |
+
+The full run performs 4,425 inner fits (15 outer folds × three meta-learners × inner 5-fold grid search) and takes roughly 10 minutes on a standard desktop; `--n-jobs` controls the parallelism. The `--quick` option uses one seed, three outer folds and reduced grids for a fast check.
 
 ## Base-tool datasets
 

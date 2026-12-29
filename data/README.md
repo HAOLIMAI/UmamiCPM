@@ -10,7 +10,7 @@
 
 Both Excel tables contain:
 
-- `PepName` — peptide sequence.
+- `PepName` — peptide sequence (leading/trailing whitespace is stripped; `length` in `Pep352_predictions.csv` is computed from this sequence).
 - `FRL` — UMPred-FRL output (continuous, 0–1).
 - `YYDS` — Umami_YYDS output (continuous, 0–1).
 - `TPDM` — TastePeptidesDM output (continuous, 0–1).
@@ -18,6 +18,8 @@ Both Excel tables contain:
 - `Real Label` — 1 = umami, 0 = non-umami.
 
 `Pep352_predictions.csv` contains `PepName`, `length`, `True_Label`, the raw and binarised tool outputs, the strict consensus count, and the probabilities and 0.5-threshold labels of the LR, RF and GBDT meta-learners.
+
+The script validates that `PepName` contains only the 20 standard amino acids, that `MRNN` is binary 0/1 and that the three continuous tool scores lie in 0–1. `length` is the number of residues in the cleaned sequence.
 
 ## Notes
 

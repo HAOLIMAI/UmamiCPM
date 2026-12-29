@@ -40,7 +40,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy import stats
-from sklearn.base import clone
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -55,7 +54,8 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import GridSearchCV, StratifiedKFold
 
-warnings.filterwarnings("ignore")
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
 
 FEATURES = ["FRL", "YYDS", "TPDM", "MRNN"]
 TOOL_NAMES = {
@@ -66,8 +66,11 @@ TOOL_NAMES = {
 }
 META_NAMES = ["LR", "RF", "GBDT"]
 
-# Full-training 5-fold grid-search selections on Pep2149.  These are fixed for
-# the final deployed models so that the published predictions are reproducible.
+# Final deployed models use the hyperparameters selected by the full-training
+# 5-fold grid search on Pep2149 (LR C=1; RF 200 trees, depth 5, split 5; GBDT
+# 100 trees, learning rate 0.05, depth 3).  Nested CV is used for primary-model
+# selection and performance estimation; test labels are not used for tuning,
+# selection or fitting.
 FINAL_PARAMS = {
     "LR": {"C": 1.0},
     "RF": {"n_estimators": 200, "max_depth": 5, "min_samples_split": 5},
@@ -110,11 +113,29 @@ def load_data(train_path, test_path):
     test = pd.read_excel(test_path, sheet_name=0)
     train = train.rename(columns={"Real Label": "Real_Label"})
     test = test.rename(columns={"Real Label": "Real_Label"})
+    # PepName is the peptide sequence in these files.  Strip incidental
+    # leading/trailing whitespace and verify that every entry is a sequence of
+    # the 20 standard amino acids.
+    for name, df in [("training", train), ("test", test)]:
+        df["PepName"] = df["PepName"].astype(str).str.strip()
     required = set(FEATURES + ["Real_Label", "PepName"])
     for name, df in [("training", train), ("test", test)]:
         missing = required - set(df.columns)
         if missing:
             raise ValueError(f"{name} data are missing columns: {sorted(missing)}")
+        bad_chars = sorted(set("".join(df["PepName"])) - set("ACDEFGHIKLMNPQRSTVWY"))
+        if bad_chars:
+            raise ValueError(
+                f"{name} PepName must contain peptide sequences; "
+                f"unexpected characters: {bad_chars}"
+            )
+        mrn = set(np.unique(df["MRNN"].astype(float)))
+        if not mrn.issubset({0.0, 1.0}):
+            raise ValueError(f"{name} MRNN must be binary 0/1; found {sorted(mrn)}")
+        for col in ["FRL", "YYDS", "TPDM"]:
+            v = df[col].astype(float)
+            if v.min() < 0 or v.max() > 1:
+                raise ValueError(f"{name} {col} must be on the 0-1 scale")
     return train, test
 
 
@@ -122,7 +143,7 @@ def make_estimator(model):
     if model == "LR":
         return LogisticRegression(random_state=42, max_iter=1000)
     if model == "RF":
-        return RandomForestClassifier(random_state=42, n_jobs=-1)
+        return RandomForestClassifier(random_state=42, n_jobs=1)
     if model == "GBDT":
         return GradientBoostingClassifier(random_state=42)
     raise ValueError(model)
@@ -154,7 +175,7 @@ def bootstrap_ci(y, score, n_boot=2000, seed=42, threshold=0.5):
     rng = np.random.default_rng(seed)
     idx1 = np.where(y == 1)[0]
     idx0 = np.where(y == 0)[0]
-    keys = ["ACC", "PRE", "REC", "F1", "MCC", "AUC", "AP"]
+    keys = ["ACC", "PRE", "REC", "SPEC", "F1", "MCC", "AUC", "AP"]
     vals = {k: [] for k in keys}
     for _ in range(n_boot):
         idx = np.concatenate([rng.choice(idx1, len(idx1), replace=True),
@@ -172,12 +193,16 @@ def bootstrap_ci(y, score, n_boot=2000, seed=42, threshold=0.5):
 
 
 def consensus_count(df):
-    """Strict consensus count: >0.5 for the three continuous tools, MRNN == 1."""
+    """Strict consensus count: >0.5 for the three continuous tools, MRNN == 1.
+
+    MRNN is validated as binary 0/1 in load_data(); ``== 1`` is therefore
+    identical to a >0.5 threshold for this feature.
+    """
     return (
         (df["FRL"].astype(float) > 0.5).astype(int)
         + (df["YYDS"].astype(float) > 0.5).astype(int)
         + (df["TPDM"].astype(float) > 0.5).astype(int)
-        + (df["MRNN"].astype(float) > 0.5).astype(int)
+        + (df["MRNN"].astype(float) == 1).astype(int)
     ).values
 
 
@@ -233,8 +258,13 @@ def delong_pair(y, score_a, score_b):
     diff = float(aucs[0] - aucs[1])
     var = float(cov[0, 0] + cov[1, 1] - 2.0 * cov[0, 1])
     se = math.sqrt(max(var, 0.0))
-    z = diff / se if se > 0 else np.nan
-    p = float(2 * stats.norm.sf(abs(z))) if se > 0 else np.nan
+    if se > 0:
+        z = diff / se
+        p = float(2 * stats.norm.sf(abs(z)))
+    elif abs(diff) < 1e-12:
+        z, p = 0.0, 1.0
+    else:
+        z, p = math.copysign(math.inf, diff), 0.0
     zc = stats.norm.ppf(0.975)
     return {"AUC1": float(aucs[0]), "AUC2": float(aucs[1]), "diff": diff,
             "SE": se, "lo": diff - zc * se, "hi": diff + zc * se,
@@ -243,6 +273,8 @@ def delong_pair(y, score_a, score_b):
 
 def holm_adjust(pvals):
     p = np.asarray(pvals, dtype=float)
+    p = np.where(np.isnan(p), 1.0, p)
+    p = np.clip(p, 0.0, 1.0)
     m = len(p)
     order = np.argsort(p)
     adj = np.empty(m)
@@ -256,7 +288,7 @@ def holm_adjust(pvals):
 # ---------------------------------------------------------------------------
 # Nested cross-validation and final models
 # ---------------------------------------------------------------------------
-def nested_cv(X, y, seeds, outer_splits, inner_splits, grids, verbose=True):
+def nested_cv(X, y, seeds, outer_splits, inner_splits, grids, n_jobs=-1, verbose=True):
     rows = []
     for seed in seeds:
         outer = StratifiedKFold(n_splits=outer_splits, shuffle=True,
@@ -267,7 +299,7 @@ def nested_cv(X, y, seeds, outer_splits, inner_splits, grids, verbose=True):
                                         random_state=42)
                 search = GridSearchCV(
                     make_estimator(model), grids[model], cv=inner,
-                    scoring="roc_auc", n_jobs=-1, refit=True, verbose=0,
+                    scoring="roc_auc", n_jobs=n_jobs, refit=True, verbose=0,
                 )
                 search.fit(X[trn], y[trn])
                 prob = search.predict_proba(X[val])[:, 1]
@@ -362,7 +394,7 @@ def calibration_tables(test, probabilities, n_bins=5):
     return pd.DataFrame(rows), summary
 
 
-def threshold_sweep(test, prob, thresholds=None):
+def threshold_sweep(test, prob, thresholds=None, model_name="primary"):
     y = test["Real_Label"].values.astype(int)
     if thresholds is None:
         thresholds = np.round(np.arange(0.2, 0.81, 0.05), 2)
@@ -370,7 +402,8 @@ def threshold_sweep(test, prob, thresholds=None):
     for t in thresholds:
         pred = (prob >= t).astype(int)
         met = binary_metrics(y, prob, threshold=float(t))
-        rows.append({"threshold": float(t), "n_candidates": int(pred.sum()),
+        rows.append({"model": model_name, "threshold": float(t),
+                     "n_candidates": int(pred.sum()),
                      "TP": met["TP"], "FP": met["FP"],
                      "precision": 100.0 * met["PRE"], "recall": 100.0 * met["REC"],
                      "F1": met["F1"], "accuracy": 100.0 * met["ACC"]})
@@ -387,6 +420,8 @@ def main():
     ap.add_argument("--test", default=str(here / "data" / "Independent validation dataset.xlsx"))
     ap.add_argument("--outdir", default=str(here / "outputs"))
     ap.add_argument("--n-boot", type=int, default=2000)
+    ap.add_argument("--n-jobs", type=int, default=-1,
+                    help="Parallel jobs passed to GridSearchCV (-1 = all cores)")
     ap.add_argument("--quick", action="store_true",
                     help="Fast smoke test (1 seed, 3 outer folds, reduced grids)")
     args = ap.parse_args()
@@ -411,7 +446,8 @@ def main():
     grids = QUICK_GRIDS if args.quick else GRIDS
     print("\nNested cross-validation (selection by mean outer-fold AUC) ...")
     nested_df, nested_summary, nested_flat, primary = nested_cv(
-        X_train, y_train, seeds, outer_splits, inner_splits, grids)
+        X_train, y_train, seeds, outer_splits, inner_splits, grids,
+        n_jobs=args.n_jobs)
     nested_df.to_csv(out / "nested_cv.csv", index=False)
     nested_summary.to_csv(out / "nested_cv_summary.csv")
     print("\nNested CV summary (mean +/- SD across outer folds):")
@@ -458,7 +494,7 @@ def main():
     # 5. Calibration and threshold sweep.
     calibration_df, calibration_summary = calibration_tables(test, probabilities)
     calibration_df.to_csv(out / "calibration.csv", index=False)
-    sweep_df = threshold_sweep(test, probabilities["RF"])
+    sweep_df = threshold_sweep(test, probabilities[primary], model_name=primary)
     sweep_df.to_csv(out / "threshold_sweep.csv", index=False)
 
     # 6. Per-peptide predictions.
@@ -473,7 +509,7 @@ def main():
         "FRL_pred_05": (test["FRL"].values > 0.5).astype(int),
         "YYDS_pred_05": (test["YYDS"].values > 0.5).astype(int),
         "TPDM_pred_05": (test["TPDM"].values > 0.5).astype(int),
-        "MRNN_pred_05": (test["MRNN"].values > 0.5).astype(int),
+        "MRNN_pred_05": (test["MRNN"].values == 1).astype(int),
         "consensus_strict": consensus_count(test),
     })
     for model in META_NAMES:
