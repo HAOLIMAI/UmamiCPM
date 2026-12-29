@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use UmamiCPM, please cite the manuscript (FOODCHEM-D-26-12124) and this repository."
+title: "UmamiCPM: stacking ensemble of umami-peptide predictors for prioritisation"
+version: "1.0.0"
+date-released: 2026-12-29
+authors:
+  - family-names: Wang
+    given-names: Haibo
+  - family-names: Liu
+    given-names: Chang
+  - family-names: Yu
+    given-names: Wei
+  - family-names: Wen
+    given-names: Yitian
+  - family-names: Li
+    given-names: Yifan
+  - family-names: Wu
+    given-names: Fenghua
+  - family-names: He
+    given-names: Zhiping
+    email: hzp@zafu.edu.cn
+repository-code: "https://github.com/HAOLIMAI/UmamiCPM"
+license: MIT
+keywords:
+  - umami peptides
+  - stacking ensemble
+  - virtual screening
+  - model calibration
+  - consensus analysis
