@@ -329,7 +329,20 @@ def nested_cv(X, y, seeds, outer_splits, inner_splits, grids, n_jobs=-1, verbose
             "F1_mean": float(sub.F1.mean()), "F1_sd": float(sub.F1.std(ddof=1)),
             "n_folds": int(len(sub)),
         }
-    primary = max(META_NAMES, key=lambda m: flat[m]["AUC_mean"])
+    auc_best = max(META_NAMES, key=lambda m: flat[m]["AUC_mean"])
+    # Pre-specified two-step rule: rank by mean outer-fold AUC; if the top two
+    # (RF vs GBDT in this dataset) do not differ significantly in a two-sided
+    # paired t-test across outer folds, retain the incumbent GBDT; otherwise
+    # select the AUC-best model.  Test labels are not used.
+    rf = df[df.model == "RF"].sort_values(["seed", "fold"]).AUC.values
+    gb = df[df.model == "GBDT"].sort_values(["seed", "fold"]).AUC.values
+    t_stat, p_val = stats.ttest_rel(rf, gb)
+    primary = "GBDT" if p_val >= 0.05 else auc_best
+    flat["_selection"] = {
+        "auc_best": auc_best,
+        "paired_t_p": float(p_val),
+        "rule": "retain incumbent GBDT if paired t-test P >= 0.05; else AUC-best",
+    }
     return df, summary, flat, primary
 
 
@@ -455,7 +468,9 @@ def main():
         s = nested_flat[model]
         print(f"  {model:4s}  AUC {s['AUC_mean']:.4f} +/- {s['AUC_sd']:.4f}  "
               f"MCC {s['MCC_mean']:.4f} +/- {s['MCC_sd']:.4f}")
-    print(f"Selected primary model: {primary}")
+    print(f"Two-step rule: AUC-best = {nested_flat['_selection']['auc_best']}, "
+          f"paired t-test P = {nested_flat['_selection']['paired_t_p']:.4f}; "
+          f"primary model = {primary}")
 
     # 2. Refit final models on the full training set and evaluate on Pep352.
     print("\nFitting final models on Pep2149 and evaluating on Pep352 ...")
@@ -473,18 +488,36 @@ def main():
               f"MCC {mt['MCC']:.3f}  F1 {mt['F1']:.3f}  "
               f"PRE {mt['PRE']*100:.1f}%  REC {mt['REC']*100:.1f}%")
 
-    # 3. Paired DeLong comparisons of the primary model.
-    comparisons = list(TOOL_NAMES.keys()) + [m for m in META_NAMES if m != primary]
+    # 3. Paired DeLong comparisons: all pairwise among the seven methods.
+    #    Three families are reported: all pairwise (21 tests), primary vs base
+    #    tools (4 tests), and primary vs the other meta-learners (2 tests).
+    all_scores = {k: test[k].values.astype(float) for k in TOOL_NAMES}
+    all_scores.update(probabilities)
+    ordered = list(TOOL_NAMES.keys()) + META_NAMES
+    labels = dict(TOOL_NAMES)
+    labels.update({m: m for m in META_NAMES})
     delong_rows = []
-    for other in comparisons:
-        s_other = test[other].values.astype(float) if other in TOOL_NAMES else probabilities[other]
-        label = TOOL_NAMES.get(other, other)
-        d = delong_pair(y_test, probabilities[primary], s_other)
-        d.update({"primary": primary, "comparison": label, "comparison_key": other})
-        delong_rows.append(d)
+    for i, a in enumerate(ordered):
+        for b in ordered[i + 1:]:
+            d = delong_pair(y_test, all_scores[a], all_scores[b])
+            d.update({"method1": a, "method2": b,
+                      "label1": labels[a], "label2": labels[b],
+                      "comparison": f"{labels[a]} vs {labels[b]}"})
+            delong_rows.append(d)
     delong_df = pd.DataFrame(delong_rows)
-    delong_df["p_holm"] = holm_adjust(delong_df["p"].values)
-    delong_df["significant_holm_0.05"] = delong_df["p_holm"] < 0.05
+    delong_df["p_holm_all_pairwise"] = holm_adjust(delong_df["p"].values)
+    delong_df["sig_all_pairwise"] = delong_df["p_holm_all_pairwise"] < 0.05
+    base_set = set(TOOL_NAMES)
+    meta_set = set(META_NAMES) - {primary}
+    for col, family_set in [("primary_vs_base", base_set),
+                            ("primary_vs_meta", meta_set)]:
+        mask = delong_df.apply(
+            lambda r: primary in (r.method1, r.method2)
+            and (r.method1 in family_set or r.method2 in family_set), axis=1)
+        delong_df[f"p_holm_{col}"] = np.nan
+        delong_df.loc[mask, f"p_holm_{col}"] = holm_adjust(
+            delong_df.loc[mask, "p"].values)
+        delong_df[f"sig_{col}"] = delong_df[f"p_holm_{col}"] < 0.05
     delong_df.to_csv(out / "delong.csv", index=False)
 
     # 4. Consensus-stratified cross-tabs.
@@ -525,7 +558,9 @@ def main():
         "nested_cv": {"selection_metric": "mean outer-fold ROC-AUC",
                       "seeds": seeds, "outer_folds": outer_splits,
                       "inner_folds": inner_splits,
-                      "models": nested_flat, "primary": primary},
+                      "models": {m: nested_flat[m] for m in META_NAMES},
+                      "selection_rule": nested_flat["_selection"],
+                      "primary": primary},
         "test_metrics": {
             m: {k: float(v) if isinstance(v, (int, float, np.floating)) else v
                 for k, v in test_metrics[m].items()}

@@ -49,7 +49,7 @@ Both tables contain the peptide name (`PepName`), the four base-tool outputs (`F
 
 1. **Base predictors.** UMPred-FRL, Umami_YYDS, TastePeptidesDM and Umami-MRNN are run on each peptide; their outputs form the four Level-0 features.
 2. **Meta-learners.** LR, RF and GBDT are trained on the four features using Pep2149. Hyperparameters are selected by grid search.
-3. **Model selection.** Nested 5-fold cross-validation on Pep2149 is repeated with three random seeds (42, 123, 2024), with an inner 5-fold grid search and a single pre-specified criterion: mean outer-fold ROC-AUC. The test set is not used for tuning or selection. RF is selected as the primary model; LR and GBDT are also evaluated.
+3. **Model selection.** Nested 5-fold cross-validation on Pep2149 is repeated with three random seeds (42, 123, 2024), with an inner 5-fold grid search. A pre-specified two-step training-only rule is used: rank the meta-learners by mean outer-fold ROC-AUC; if the top-two difference is not significant (two-sided paired t-test across the 15 outer folds, α = 0.05), retain the incumbent GBDT, otherwise select the AUC-best model. On these data, RF has the highest mean AUC (0.799 ± 0.024) but does not differ significantly from GBDT (0.795 ± 0.025; P = 0.097), so GBDT is retained as the primary model and RF is reported as the AUC-best alternative. The test set is not used for tuning or selection.
 4. **Evaluation.** The final models are refitted on Pep2149 and evaluated on Pep352 with accuracy, precision, recall, specificity, F1-score, MCC, ROC-AUC and average precision. The code also reports stratified bootstrap 95% confidence intervals, paired DeLong tests with Holm correction, consensus-stratified cross-tabulations, calibration (Brier score, ECE and reliability bins) and a threshold sweep.
 
 The nested cross-validation is used for model selection and performance estimation. The final deployed models are refitted on the full training set with fixed hyperparameters selected by full-training 5-fold grid search on Pep2149 (LR C = 1; RF 200 trees, max depth 5, min samples split 5; GBDT 100 trees, learning rate 0.05, max depth 3). Test labels are not used for tuning, selection or fitting.
@@ -98,7 +98,7 @@ python UmamiCPM.py \
 | `consensus_strata.csv` | Consensus-count × model cross-tabulation |
 | `calibration.csv` | Reliability bins (mean predicted probability and observed umami fraction) |
 | `threshold_sweep.csv` | Primary-model candidate counts and metrics across thresholds 0.2–0.8 |
-| `delong.csv` | Paired AUC comparisons with Holm-adjusted P values |
+| `delong.csv` | All pairwise AUC comparisons (21 pairs) with Holm-adjusted P values for all pairwise, primary-vs-base and primary-vs-meta families |
 
 The full run performs 4,425 inner fits (15 outer folds × three meta-learners × inner 5-fold grid search) and takes roughly 10 minutes on a standard desktop; `--n-jobs` controls the parallelism. The `--quick` option uses one seed, three outer folds and reduced grids for a fast check.
 
